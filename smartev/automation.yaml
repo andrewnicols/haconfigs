@@ -1,0 +1,134 @@
+# This is a commented copy of the YAML automation configuration for a smart EV charging system.
+# It includes conditions, actions, and triggers to manage the EV charger based on solar power availability
+# and user-defined limits.
+# The automation adjusts the charging current dynamically to optimize energy usage and ensure efficient charging.
+# The automation is designed to work with a solar inverter and an EV charger, adjusting the charge rate
+# based on available solar power and user-defined limits.
+
+# Note: These comments are removed by the Home Assistant automation editor.
+alias: Smart EV Charging - Adaptive with Controls
+description: Adjust EV charger current based on PV, with dashboard controls
+triggers:
+  # Trigger every minute to check conditions and adjust charging
+  # This can be more frequently if needed, but I would not recommend more than 4 times per minute because it takes a while for charge rate to change.
+  - trigger: time_pattern
+    minutes: "*"
+
+
+# The automation will only run if the following conditions are met:
+# - The input boolean `enable_smart_ev_charging` is turned on.
+# - The charger is connected (i.e., the sensor `sigen_ac_charger_system_state` is not "Not Connected").
+# These conditions ensure that the automation does not run when the charger is disconnected or when smart charging is disabled.
+# The `enable_smart_ev_charging` input boolean is a "Toggle" Helper to disable the automation when not needed.
+conditions:
+  - condition: state
+    entity_id: input_boolean.enable_smart_ev_charging
+    state: "on"
+  - condition: not
+    conditions:
+      - condition: state
+        entity_id: sensor.sigen_ac_charger_system_state
+        state: Not Connected
+    alias: If the charger is connected
+
+actions:
+  # We calculate the charging parameters based on current solar power, user-defined limits, and the current state of the charger.
+  - variables:
+      # The min_amps is the minimum current the charger can draw, set to 6A.
+      # This is the minimum current defined in the spec.
+      min_amps: 6
+      # The max_amps is the maximum current the charger can draw, set to 32
+      # This should probably come from 'ac_charger_input_breaker_rated_current' in the future.
+      max_amps: 32
+
+      # This is the current charging current set in the charger.
+      current_amps: "{{ states('number.sigen_ac_charger_charger_output_current') | int }}"
+
+      # The max_draw_allowed is the maximum current allowed to be drawn from the grid.
+      # This is an "Input Number" Helper that allows the user to set the maximum current.
+      # It is shown on the dashboard to allow the user to adjust the maximum current drawn from the grid.
+      max_draw_allowed: "{{ states('input_number.smart_ev_max_grid_draw') | int }}"
+
+      # The lower_limit is the minimum current that should be drawn from the grid,
+      # which is set by the user in the input number `smart_ev_minimum_amp`.
+      # This is an "Input Number" Helper that allows the user to set the minimum current.
+      # It is shown on the dashboard to allow the user to adjust the minimum current before charging is stopped.
+      lower_limit: "{{ states('input_number.smart_ev_minimum_amp') | int }}"
+
+      # The available_kw is the available solar power in kW, calculated as the negative of the grid active power.
+      # This is the amount of power currently being exported to the grid.
+      available_kw: >-
+        {{ 0 - states('sensor.sigen_plant_grid_active_power') | float(6) |
+        float(6) }}
+
+      # The charging_kw is the current charging power in kW, which is read from the sensor.
+      # It is _not_ the current value because it can take a while for the charge rate to change.
+      charging_kw: "{{ states('sensor.sigen_ac_charger_charging_power') | float(6) }}"
+
+      # We calculate the target solar power in kW, which is the sum of available solar power and current charging power.
+      target_solar_kw: "{{ available_kw + charging_kw }}"
+
+      # The target solar amp is calculated based on the target solar power in kW.
+      # It is calculated by converting kW to amps, assuming a voltage of 245V (which is a little high).
+      # We also remove 125W to account for a bit of variation.
+      # The formula is: (target_solar_kw * 1000 - 125) / 245.0
+      target_solar_amp: |
+        {{ ( ( ( target_solar_kw * 1000 ) - 125 ) / 245.0 ) | float | int }}
+
+      # Now limit the target solar amp to 0 <= value <= 32.
+      limited_target_solar_amp: |
+        {{ [ target_solar_amp, 0 ] | max }}
+
+      # Add the maximum draw allowed.
+      target_total_amp: |
+        {{ ( limited_target_solar_amp + max_draw_allowed ) | int }}
+
+      # Now we limit the target total amp to the maximum allowed by the charger and the minimum allowed by the specification.
+      limited_target_total_amp: |
+        {{ [ [ target_total_amp, max_amps ] | min, min_amps ] | max }}
+
+      # We determine if we should charge based on the target total amp and the user-defined lower limit.
+      should_charge: |
+        {{ target_total_amp | int >= lower_limit }}
+    alias: Calculate charge variables
+
+  # Enable or disable the charger based on the values we calculated above, and set the charge rate.
+  - alias: Turn the charger on and set the charge rate
+    if:
+      - condition: template
+        value_template: "{{ should_charge }}"
+        alias: If we should charge...
+    then:
+
+      # We want to charge.
+      - alias: Turn the charger on if it is currently disabled
+        if:
+          - condition: state
+            entity_id: switch.sigen_ac_charger_ac_charger_power
+            state: "off"
+        then:
+          - target:
+              entity_id:
+                - number.sigen_ac_charger_charger_output_current
+            data:
+              value: "{{ target_total_amp }}"
+            action: number.set_value
+            enabled: true
+            alias: Turn on the charger
+      - alias: Set the charge rate
+        action: number.set_value
+        target:
+          entity_id:
+            - number.sigen_ac_charger_charger_output_current
+        data:
+          value: "{{ limited_target_total_amp }}"
+
+    # Turn the charger off (call the Stop write-only entity).
+    else:
+      - type: turn_off
+        device_id: 2a7939346d3b3c7166a902cfd3f657cb
+        entity_id: 7d24378b5aefe091e2ec6f98e3d745f6
+        domain: switch
+        enabled: true
+        alias: Turn the charger off
+mode: single
